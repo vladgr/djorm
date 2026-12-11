@@ -1,0 +1,24 @@
+[package]
+name = "djorm"
+version = "0.1.0"
+edition = "2021"
+description = "Django-inspired application and model discovery on SeaORM"
+
+[workspace]
+members = ["djorm-build", "djorm-macros", "examples/two-apps"]
+resolver = "2"
+
+[dependencies]
+djorm-macros = { version = "0.1.0", path = "djorm-macros" }
+inventory = "0.3"
+tokio = { version = "1", features = ["sync"] }
+sea-orm = { version = "1.1", default-features = false, features = [
+    "macros",
+    "sqlx-postgres",
+    "runtime-tokio-rustls",
+    "with-chrono",
+] }
+
+[dev-dependencies]
+sea-orm = { version = "1.1", default-features = false, features = ["mock"] }
+tokio = { version = "1", features = ["macros", "rt"] }

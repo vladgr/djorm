@@ -1,0 +1,16 @@
+[package]
+name = "djorm-two-apps"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Renaming exercises macro hygiene without direct SeaORM/inventory runtime dependencies.
+django = { package = "djorm", path = "../.." }
+
+[build-dependencies]
+djorm-build = { path = "../../djorm-build" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+sea-orm = { version = "1.1", default-features = false, features = ["mock"] }

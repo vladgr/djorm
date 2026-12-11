@@ -1,0 +1,8 @@
+[package]
+name = "djorm-build"
+version = "0.1.0"
+edition = "2021"
+description = "Build-time discovery of Djorm applications"
+
+[dependencies]
+syn = "2"

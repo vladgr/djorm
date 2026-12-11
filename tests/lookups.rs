@@ -1,0 +1,830 @@
+use std::collections::BTreeMap;
+
+use djorm::sea_orm::prelude::{Date, DateTime, DateTimeWithTimeZone, Time};
+use djorm::sea_orm::sea_query::{Condition, Expr, Order};
+use djorm::sea_orm::{
+    ColumnTrait, DbBackend, MockDatabase, QuerySelect, QueryTrait, Value, Values,
+};
+use djorm::{get_model, lookup, Lookup, LookupValue, Registry, RelationKind};
+
+mod models {
+    use super::*;
+
+    #[djorm::model(app = "lookups", table = "authors")]
+    pub struct Author {
+        pub name: String,
+        pub age: i32,
+        #[unique]
+        pub code: String,
+    }
+
+    #[djorm::model(app = "lookups", table = "entries")]
+    #[many_to_many(Tag, name = "tags", through = EntryTag,
+        from_field = "entry_id", to_field = "tag_code", related_name = "entries")]
+    pub struct Entry {
+        #[sea_orm(column_name = "headline")]
+        pub title: String,
+        pub score: i32,
+        pub published: DateTime,
+        pub day: Date,
+        pub clock: Time,
+        pub zoned: DateTimeWithTimeZone,
+        pub active: bool,
+        #[foreign_key(Author, related_name = "entries")]
+        #[sea_orm(column_name = "writer_id")]
+        pub author_id: Option<i64>,
+        #[foreign_key(Author, related_name = "reviewed")]
+        pub reviewer_id: Option<i64>,
+    }
+
+    #[djorm::model(app = "lookups", table = "tags")]
+    pub struct Tag {
+        #[primary_key]
+        pub code: String,
+        pub name: String,
+        pub age: i32,
+        #[foreign_key(Author, related_name = "tags")]
+        pub owner_id: Option<i64>,
+    }
+
+    #[djorm::model(app = "lookups", table = "entry_tags")]
+    pub struct EntryTag {
+        #[foreign_key(Entry, related_name = "+")]
+        pub entry_id: i32,
+        #[foreign_key(Tag, to_field = "code", related_name = "+")]
+        pub tag_code: String,
+    }
+
+    #[djorm::model(app = "lookups", table = "nodes")]
+    #[many_to_many("self", name = "following", through = NodeLink,
+        from_field = "from_id", to_field = "to_id", related_name = "followers")]
+    pub struct Node {
+        #[foreign_key("self", related_name = "children")]
+        pub parent_id: Option<i64>,
+    }
+
+    #[djorm::model(app = "lookups", table = "node_links")]
+    pub struct NodeLink {
+        #[foreign_key(Node, related_name = "+")]
+        pub from_id: i64,
+        #[foreign_key(Node, related_name = "+")]
+        pub to_id: i64,
+    }
+
+    #[djorm::model(app = "lookups", table = "__djl0")]
+    pub struct AliasCollision {
+        #[foreign_key(Author, related_name = "+")]
+        pub author_id: i64,
+    }
+
+    #[djorm::model(app = "lookups", table = "named_foreign_keys")]
+    pub struct NamedForeignKey {
+        #[foreign_key(Author, related_name = "+")]
+        pub author: i64,
+    }
+
+    #[djorm::model(app = "lookups", table = "lookup_fields")]
+    pub struct LookupFields {
+        pub exact: String,
+        pub year: i32,
+    }
+
+    #[djorm::model(app = "lookups", table = "keyword_references")]
+    pub struct KeywordReference {
+        #[foreign_key(LookupFields, related_name = "+")]
+        pub record_id: i64,
+    }
+}
+use models::{AliasCollision, Author, Entry, EntryTag, Node, NodeLink, Tag};
+
+fn build(path: &str, value: impl Into<LookupValue>) -> djorm::sea_orm::Statement {
+    get_model("lookups", "Entry")
+        .objects()
+        .filter((path, value.into()))
+        .build(DbBackend::Postgres)
+}
+
+fn values(statement: &djorm::sea_orm::Statement) -> &[Value] {
+    &statement.values.as_ref().unwrap().0
+}
+
+#[test]
+fn all_text_lookups_work_on_local_fk_and_m2m_fields() {
+    for (field, joins) in [
+        ("title", 0),
+        ("author__name", 1),
+        ("tags__name", 2),
+        ("tags__owner__name", 3),
+        ("author__entries__title", 2),
+    ] {
+        for (op, sql_op, expected) in [
+            ("exact", " = ", "Rust"),
+            ("iexact", " ILIKE ", "Rust"),
+            ("contains", " LIKE ", "%Rust%"),
+            ("icontains", " ILIKE ", "%Rust%"),
+            ("startswith", " LIKE ", "Rust%"),
+            ("istartswith", " ILIKE ", "Rust%"),
+            ("endswith", " LIKE ", "%Rust"),
+            ("iendswith", " ILIKE ", "%Rust"),
+            ("regex", " ~ ", "Rust"),
+            ("iregex", " ~* ", "Rust"),
+            ("search", " @@ ", "Rust"),
+        ] {
+            let statement = build(&format!("{field}__{op}"), "Rust");
+            assert!(
+                statement.sql.contains(sql_op),
+                "{field}__{op}: {}",
+                statement.sql
+            );
+            assert_eq!(statement.sql.matches("LEFT JOIN").count(), joins);
+            assert_eq!(values(&statement), &[Value::from(expected)]);
+        }
+    }
+    assert!(build("title__search", "Rust")
+        .sql
+        .contains("to_tsvector(COALESCE("));
+    assert!(build("title__search", "Rust")
+        .sql
+        .contains("plainto_tsquery($1)"));
+}
+
+#[test]
+fn all_numeric_comparisons_work_through_both_relationship_types() {
+    for field in ["score", "author__age", "tags__age", "tags__owner__age"] {
+        for (suffix, op) in [
+            ("", "="),
+            ("__exact", "="),
+            ("__gt", ">"),
+            ("__gte", ">="),
+            ("__lt", "<"),
+            ("__lte", "<="),
+        ] {
+            let statement = build(&format!("{field}{suffix}"), 42);
+            assert!(statement.sql.ends_with(&format!(" {op} $1")));
+            assert_eq!(values(&statement), &[42.into()]);
+        }
+        let statement = build(&format!("{field}__in"), vec![1, 3, 5]);
+        assert!(statement.sql.ends_with(" IN ($1, $2, $3)"));
+        assert_eq!(values(&statement), &[1.into(), 3.into(), 5.into()]);
+        let statement = build(&format!("{field}__range"), (2, 8));
+        assert!(statement.sql.ends_with(" BETWEEN $1 AND $2"));
+        assert_eq!(values(&statement), &[2.into(), 8.into()]);
+    }
+}
+
+#[test]
+fn accepts_runtime_strings_owned_and_borrowed_values_and_lists() {
+    let path = String::from("title__startswith");
+    let text = String::from("hello");
+    assert_eq!(values(&build(&path, &text)), &["hello%".into()]);
+    assert_eq!(values(&build(&path, text.clone())), &["hello%".into()]);
+    assert_eq!(values(&build("score__in", [1, 2])), &[1.into(), 2.into()]);
+    assert_eq!(
+        values(&build("score__in", &[1, 2][..])),
+        &[1.into(), 2.into()]
+    );
+    assert_eq!(values(&build("score__range", 1..=2)), &[1.into(), 2.into()]);
+    let numbers = vec![1, 2];
+    assert_eq!(values(&build("score__in", &numbers)), &[1.into(), 2.into()]);
+    let filters = vec![
+        lookup(path, text),
+        lookup("score__in", [1, 2]),
+        lookup("active", true),
+    ];
+    let query = Entry::objects().filter(&filters);
+    assert_eq!(query.build(DbBackend::Postgres).values.unwrap().0.len(), 4);
+    let query = Entry::objects().filter(filters.as_slice());
+    assert_eq!(query.build(DbBackend::Postgres).values.unwrap().0.len(), 4);
+}
+
+#[test]
+fn every_temporal_transform_is_chainable() {
+    for (name, expression) in [
+        ("year", "EXTRACT(year FROM"),
+        ("month", "EXTRACT(month FROM"),
+        ("day", "EXTRACT(day FROM"),
+        ("week", "EXTRACT(week FROM"),
+        ("week_day", "EXTRACT(DOW FROM"),
+        ("hour", "EXTRACT(hour FROM"),
+        ("minute", "EXTRACT(minute FROM"),
+        ("second", "FLOOR(EXTRACT(SECOND FROM"),
+    ] {
+        for prefix in [
+            "published",
+            "zoned",
+            "author__entries__published",
+            "tags__entries__published",
+        ] {
+            let statement = build(&format!("{prefix}__{name}__gte"), 2);
+            assert!(statement.sql.contains(expression), "{}", statement.sql);
+            assert!(statement.sql.ends_with(" >= $1"));
+            assert_eq!(values(&statement), &[2.into()]);
+            let exact = build(&format!("{prefix}__{name}"), 2);
+            assert!(exact.sql.ends_with(" = $1"));
+        }
+    }
+    let weekday = build("day__week_day__in", [1, 7]);
+    assert!(weekday.sql.contains("EXTRACT(DOW FROM"));
+    assert!(weekday.sql.contains("+ 1"));
+    assert!(weekday.sql.ends_with(" IN ($1, $2)"));
+    assert!(build("clock__hour", 8).sql.contains("EXTRACT(hour FROM"));
+    assert!(build("published__date__year__range", [2020, 2026])
+        .sql
+        .contains("BETWEEN"));
+    assert!(build("published__time__second", 9)
+        .sql
+        .contains("FLOOR(EXTRACT(SECOND FROM CAST("));
+}
+
+#[test]
+fn date_and_time_accept_native_values_or_bound_strings_with_casts() {
+    let date = Date::from_ymd_opt(2026, 12, 9).unwrap();
+    let time = Time::from_hms_opt(11, 12, 13).unwrap();
+    let statement = build("published__date", date);
+    assert!(statement
+        .sql
+        .contains(r#"CAST("entries"."published" AS date) = $1"#));
+    assert_eq!(values(&statement), &[date.into()]);
+    assert_eq!(values(&build("published__time", time)), &[time.into()]);
+    let statement = build("published__date__in", ["2026-01-01", "2026-12-09"]);
+    assert!(statement
+        .sql
+        .ends_with(" IN (CAST($1 AS date), CAST($2 AS date))"));
+    assert_eq!(
+        values(&statement),
+        &["2026-01-01".into(), "2026-12-09".into()]
+    );
+    assert!(build("published__time__gte", "11:00:00")
+        .sql
+        .ends_with(" >= CAST($1 AS time)"));
+    assert!(build("zoned__gte", "2026-12-09T11:00:00+01:00")
+        .sql
+        .ends_with(" >= CAST($1 AS timestamptz)"));
+    assert!(build("published", date.and_time(time))
+        .sql
+        .ends_with(" = $1"));
+}
+
+#[test]
+fn escapes_like_wildcards_and_binds_all_user_input() {
+    let input = r#"x%_\'; DROP TABLE entries; --"#;
+    for suffix in [
+        "contains",
+        "icontains",
+        "startswith",
+        "istartswith",
+        "endswith",
+        "iendswith",
+        "iexact",
+    ] {
+        let statement = build(&format!("title__{suffix}"), input);
+        assert!(!statement.sql.contains("DROP"));
+        assert!(statement.sql.ends_with(r#" ESCAPE E'\\'"#));
+        let escaped = input
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let expected = match suffix {
+            "contains" | "icontains" => format!("%{escaped}%"),
+            "startswith" | "istartswith" => format!("{escaped}%"),
+            "endswith" | "iendswith" => format!("%{escaped}"),
+            _ => escaped,
+        };
+        assert_eq!(values(&statement), &[expected.into()]);
+    }
+    for suffix in ["exact", "regex", "iregex", "search"] {
+        let statement = build(&format!("title__{suffix}"), input);
+        assert!(!statement.sql.contains("DROP"));
+        assert_eq!(values(&statement), &[input.into()]);
+    }
+    assert!(Entry::objects()
+        .try_filter(("title; DROP TABLE entries", input))
+        .is_err());
+}
+
+#[test]
+fn handles_null_comparisons_and_empty_in_lists() {
+    for path in ["title", "author_id", "author__name", "tags__name", "tags"] {
+        assert!(build(path, Option::<String>::None)
+            .sql
+            .ends_with(" IS NULL"));
+        assert!(build(&format!("{path}__isnull"), true)
+            .sql
+            .ends_with(" IS NULL"));
+        assert!(build(&format!("{path}__isnull"), false)
+            .sql
+            .ends_with(" IS NOT NULL"));
+        assert!(build(&format!("{path}__iexact"), Option::<String>::None)
+            .sql
+            .ends_with(" IS NULL"));
+    }
+    assert!(build("score__in", Vec::<i32>::new()).sql.ends_with("FALSE"));
+    assert!(build("score__in", [None::<i32>]).sql.ends_with("FALSE"));
+    assert_eq!(values(&build("score__in", [None, Some(4)])), &[4.into()]);
+}
+
+#[test]
+fn fk_aliases_terminal_relations_and_renamed_columns() {
+    let raw = build("author_id__gte", 3);
+    assert!(raw.sql.ends_with(r#""entries"."writer_id" >= $1"#));
+    assert!(!raw.sql.contains("JOIN"));
+    let related = build("author", 3);
+    assert!(related
+        .sql
+        .contains(r#""entries"."writer_id" = "__djl0"."id""#));
+    assert!(related.sql.ends_with(r#""__djl0"."id" = $1"#));
+    assert!(build("pk__in", [1, 2])
+        .sql
+        .ends_with(r#""entries"."id" IN ($1, $2)"#));
+    assert!(build("tags__pk__in", ["rust", "orm"])
+        .sql
+        .ends_with(r#""__djl1"."code" IN ($1, $2)"#));
+    assert!(build("tags__in", ["rust"])
+        .sql
+        .ends_with(r#""__djl1"."code" IN ($1)"#));
+    assert!(build("title", "hello")
+        .sql
+        .contains(r#""entries"."headline" = $1"#));
+}
+
+#[test]
+fn many_to_many_joins_use_intermediary_fields_and_reverse_correctly() {
+    let relation = &djorm::registry()
+        .resolve_path(Entry::metadata(), "tags", false)
+        .unwrap()[0];
+    assert_eq!(relation.kind, RelationKind::ManyToMany);
+    let through = relation.through.as_ref().unwrap();
+    assert_eq!(through.model, EntryTag::metadata());
+    assert_eq!(through.source_field, "entry_id");
+    assert_eq!(through.target_field, "tag_code");
+    let statement = build("tags__name__contains", "Rust");
+    assert!(statement
+        .sql
+        .contains(r#"LEFT JOIN "entry_tags" AS "__djl0" ON "entries"."id" = "__djl0"."entry_id""#));
+    assert!(statement
+        .sql
+        .contains(r#"LEFT JOIN "tags" AS "__djl1" ON "__djl0"."tag_code" = "__djl1"."code""#));
+    let reverse = Tag::objects()
+        .filter(("entries__score__gte", 5))
+        .build(DbBackend::Postgres);
+    assert!(reverse
+        .sql
+        .contains(r#""tags"."code" = "__djl0"."tag_code""#));
+    assert!(reverse
+        .sql
+        .contains(r#""__djl0"."entry_id" = "__djl1"."id""#));
+    assert_eq!(values(&reverse), &[5.into()]);
+}
+
+#[test]
+fn grouped_filters_share_joins_and_chained_filters_can_match_different_rows() {
+    let grouped = Entry::objects()
+        .filter([
+            lookup("tags__name__startswith", "Rust"),
+            lookup("tags__age__gte", 18),
+        ])
+        .build(DbBackend::Postgres);
+    assert_eq!(grouped.sql.matches("LEFT JOIN").count(), 2);
+    assert!(grouped.sql.contains(r#""__djl1"."name" LIKE $1"#));
+    assert!(grouped.sql.contains(r#""__djl1"."age" >= $2"#));
+    let chained = Entry::objects()
+        .filter(("tags__name__startswith", "Rust"))
+        .filter(("tags__age__gte", 18))
+        .build(DbBackend::Postgres);
+    assert_eq!(chained.sql.matches("LEFT JOIN").count(), 4);
+    assert!(chained.sql.contains(r#""__djl3"."age" >= $2"#));
+    let reverse = Author::objects()
+        .filter([("entries__score__gt", 2), ("entries__score__lt", 7)])
+        .build(DbBackend::Postgres);
+    assert_eq!(reverse.sql.matches("LEFT JOIN").count(), 1);
+}
+
+#[test]
+fn self_relations_multiple_fks_and_colliding_table_aliases_are_unambiguous() {
+    let statement = Node::objects()
+        .filter([
+            lookup("parent__parent__pk", 3),
+            lookup("following__followers__pk", 4),
+        ])
+        .build(DbBackend::Postgres);
+    assert_eq!(statement.sql.matches("LEFT JOIN").count(), 6);
+    let statement = Entry::objects()
+        .filter([lookup("author__name", "a"), lookup("reviewer__name", "b")])
+        .build(DbBackend::Postgres);
+    assert_eq!(statement.sql.matches("LEFT JOIN").count(), 2);
+    assert!(statement.sql.contains(r#""__djl0"."name" = $1"#));
+    assert!(statement.sql.contains(r#""__djl1"."name" = $2"#));
+    let collision = AliasCollision::objects()
+        .filter(("author__name", "a"))
+        .build(DbBackend::Postgres);
+    assert!(collision
+        .sql
+        .contains(r#"FROM "__djl0" LEFT JOIN "authors" AS "__djl1""#));
+}
+
+#[test]
+fn dynamic_filters_keep_typed_results_and_compose_with_native_conditions() {
+    let condition = Condition::any()
+        .add(Expr::col((models::entry::Entity, models::entry::Column::Score)).gt(1))
+        .add(Expr::col((models::entry::Entity, models::entry::Column::Score)).lt(0));
+    let base = Entry::objects()
+        .filter(condition)
+        .filter(("author__age__gte", 18))
+        .limit(10);
+    let statement = base.clone().build(DbBackend::Postgres);
+    assert!(statement.sql.contains(" OR "));
+    assert!(statement.sql.contains(" >= $3"));
+    let dynamic = base
+        .dynamic()
+        .filter(("tags__name", "Rust"))
+        .select_related("author")
+        .prefetch_related("tags__owner")
+        .order_by("score", Order::Desc)
+        .distinct();
+    let sql = dynamic.build(DbBackend::Postgres).sql;
+    assert!(sql.starts_with("SELECT DISTINCT "));
+    assert!(sql.contains(r#""__djl2"."name" = $4"#));
+    assert!(sql.contains(r#"LEFT JOIN "authors" AS "__dj1""#));
+    assert!(sql.contains(r#"ORDER BY "entries"."score" DESC LIMIT"#));
+    let typed = Entry::objects().filter(models::entry::Column::Id.eq(7));
+    assert_eq!(
+        typed.clone().build(DbBackend::Postgres),
+        typed.sea_orm().build(DbBackend::Postgres)
+    );
+}
+
+#[test]
+fn rejects_unknown_paths_invalid_transform_types_and_value_shapes_at_construction() {
+    let invalid: Vec<Lookup> = vec![
+        lookup("", 1),
+        lookup("score__", 1),
+        lookup("__score", 1),
+        lookup("score____gte", 1),
+        lookup("missing", 1),
+        lookup("author__missing", 1),
+        lookup("tags__missing__name", 1),
+        lookup("score__gtee", 1),
+        lookup("score__gte__exact", 1),
+        lookup("score__year", 1),
+        lookup("title__date", "2026-12-09"),
+        lookup("day__hour", 8),
+        lookup("clock__year", 2026),
+        lookup("published__year__month", 3),
+        lookup("published__date__time", "12:00"),
+        lookup("title__isnull", "true"),
+        lookup("score__contains", "3"),
+        lookup("title__contains", 3),
+        lookup("score__exact", "3"),
+        lookup("active", 1),
+        lookup("score__gt", Option::<i32>::None),
+        lookup("score__in", 1),
+        lookup("score__range", 1),
+        lookup("score__range", [1]),
+        lookup("score__range", [1, 2, 3]),
+        lookup("score__range", [None, Some(2)]),
+        lookup("score", [1, 2]),
+        lookup("score__in", ["bad"]),
+        lookup("published__date", 20261209),
+    ];
+    for lookup in invalid {
+        let path = lookup.path.clone();
+        let error = Entry::objects().try_filter(lookup.clone()).unwrap_err();
+        assert_eq!(error.path, path);
+        assert!(error.to_string().contains("lookups.Entry"));
+        assert!(get_model("lookups", "Entry")
+            .objects()
+            .try_filter(lookup)
+            .is_err());
+    }
+}
+
+#[test]
+#[should_panic(expected = "Invalid lookup 'author__nmae' on 'lookups.Entry'")]
+fn filter_panics_for_string_typos_without_requiring_database_setup() {
+    Entry::objects().filter(("author__nmae", "Rust"));
+}
+
+#[test]
+fn uses_isolated_registry_and_preserves_clones_and_laziness() {
+    let registry = Registry::from_models([
+        Entry::metadata(),
+        Author::metadata(),
+        EntryTag::metadata(),
+        Tag::metadata(),
+    ])
+    .unwrap();
+    let base = registry.objects(Entry::metadata());
+    let filtered = base
+        .clone()
+        .filter(("tags__owner__name__iexact", "a"))
+        .limit(3)
+        .offset(1);
+    assert_eq!(
+        filtered
+            .build(DbBackend::Postgres)
+            .sql
+            .matches("LEFT JOIN")
+            .count(),
+        3
+    );
+    assert!(!base.build(DbBackend::Postgres).sql.contains("JOIN"));
+    assert!(djorm::db::get().is_err());
+}
+
+fn row(values: Vec<Value>) -> BTreeMap<String, Value> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| (format!("__dj0_{index}"), value))
+        .collect()
+}
+
+#[tokio::test]
+async fn typed_filter_execution_keeps_native_row_type() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([[Author {
+            id: 1,
+            name: "Ada".into(),
+            age: 30,
+            code: "ada".into(),
+        }]])
+        .into_connection();
+    let authors: Vec<Author> = Author::objects()
+        .filter(("age__gte", 18))
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(authors[0].name, "Ada");
+    let log = db.into_transaction_log();
+    assert_eq!(log.len(), 1);
+    assert!(format!("{log:?}").contains("age"));
+}
+
+#[tokio::test]
+async fn filtering_does_not_populate_relation_caches() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([vec![
+            row(vec![1i64.into(), "Ada".into(), 30.into(), "ada".into()]),
+            row(vec![2i64.into(), "Bob".into(), 40.into(), "bob".into()]),
+            row(vec![
+                3i64.into(),
+                "No tags".into(),
+                50.into(),
+                "none".into(),
+            ]),
+        ]])
+        .into_connection();
+    let authors = Author::objects()
+        .filter(("tags__name__icontains", "rust"))
+        .dynamic()
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert!(!authors[0].is_loaded("tags"));
+    assert_eq!(db.into_transaction_log().len(), 1);
+}
+
+#[tokio::test]
+async fn m2m_prefetch_caches_collections_and_nested_paths_without_n_plus_one() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([
+            vec![
+                row(vec![1i64.into(), Value::BigInt(None)]),
+                row(vec![2i64.into(), Value::BigInt(None)]),
+                row(vec![3i64.into(), Value::BigInt(None)]),
+            ],
+            vec![
+                row(vec![1i64.into(), 1i64.into(), 10i64.into()]),
+                row(vec![2i64.into(), 2i64.into(), 10i64.into()]),
+                row(vec![3i64.into(), 2i64.into(), 20i64.into()]),
+            ],
+            vec![
+                row(vec![10i64.into(), 100i64.into()]),
+                row(vec![20i64.into(), Value::BigInt(None)]),
+            ],
+            vec![row(vec![100i64.into(), Value::BigInt(None)])],
+        ])
+        .into_connection();
+    let nodes = Node::objects()
+        .filter(("following__pk__gte", 10))
+        .prefetch_related("following__parent")
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(nodes[0].related_many("following").len(), 1);
+    assert_eq!(nodes[1].related_many("following").len(), 2);
+    assert_eq!(nodes[2].related_many("following").len(), 0);
+    for node in &nodes[..2] {
+        let following = &node.related_many("following")[0];
+        assert_eq!(following.get::<i64>("id"), 10);
+        assert_eq!(
+            following.related_one("parent").unwrap().get::<i64>("id"),
+            100
+        );
+    }
+    assert!(nodes[1].related_many("following")[1]
+        .related_one("parent")
+        .is_none());
+    let queries = db.into_transaction_log();
+    assert_eq!(queries.len(), 4);
+    let log = format!("{queries:?}");
+    assert!(log.contains("node_links"));
+    assert!(log.contains("100"));
+}
+
+#[tokio::test]
+async fn reverse_m2m_and_integer_width_normalization_work_in_prefetch() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([
+            vec![
+                row(vec![
+                    "rust".into(),
+                    "Rust".into(),
+                    1.into(),
+                    Value::BigInt(None),
+                ]),
+                row(vec![
+                    "empty".into(),
+                    "Empty".into(),
+                    2.into(),
+                    Value::BigInt(None),
+                ]),
+            ],
+            vec![row(vec![1i64.into(), 42i32.into(), "rust".into()])],
+            vec![entry_row(42)],
+        ])
+        .into_connection();
+    let tags = Tag::objects()
+        .prefetch_related("entries")
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(tags[0].related_many("entries")[0].get::<i64>("id"), 42);
+    assert!(tags[1].related_many("entries").is_empty());
+    assert_eq!(db.into_transaction_log().len(), 3);
+}
+
+fn entry_row(id: i64) -> BTreeMap<String, Value> {
+    let date = Date::from_ymd_opt(2026, 12, 9).unwrap();
+    let time = Time::from_hms_opt(11, 0, 0).unwrap();
+    let zoned: DateTimeWithTimeZone = "2026-12-09T11:00:00+01:00".parse().unwrap();
+    row(vec![
+        id.into(),
+        "Post".into(),
+        5.into(),
+        date.and_time(time).into(),
+        date.into(),
+        time.into(),
+        zoned.into(),
+        true.into(),
+        Value::BigInt(None),
+        Value::BigInt(None),
+    ])
+}
+
+#[tokio::test]
+async fn forward_m2m_uses_normalized_parent_keys_and_skips_empty_links() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([
+            vec![entry_row(42), entry_row(43)],
+            vec![row(vec![1i64.into(), 42i32.into(), "rust".into()])],
+            vec![row(vec![
+                "rust".into(),
+                "Rust".into(),
+                1.into(),
+                Value::BigInt(None),
+            ])],
+        ])
+        .into_connection();
+    let entries = Entry::objects()
+        .prefetch_related("tags")
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        entries[0].related_many("tags")[0].get::<String>("code"),
+        "rust"
+    );
+    assert!(entries[1].related_many("tags").is_empty());
+    assert_eq!(db.into_transaction_log().len(), 3);
+
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([vec![row(vec![1i64.into(), Value::BigInt(None)])], vec![]])
+        .into_connection();
+    let nodes = Node::objects()
+        .prefetch_related("following")
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert!(nodes[0].related_many("following").is_empty());
+    assert_eq!(db.into_transaction_log().len(), 2);
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+        .into_connection();
+    assert!(Node::objects()
+        .prefetch_related("following")
+        .all_on(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(db.into_transaction_log().len(), 1);
+}
+
+#[test]
+#[should_panic(expected = "select_related cannot follow a collection")]
+fn m2m_select_related_reports_use_prefetch() {
+    Entry::objects().select_related("tags__owner");
+}
+
+#[test]
+fn intermediary_types_are_registered_normally() {
+    assert!(get_model("lookups", "NodeLink").is::<NodeLink>());
+    assert_eq!(get_model("lookups", "Entry").fields().len(), 10);
+    let statement = Entry::objects()
+        .filter([lookup("score__range", (1, 3)), lookup("title", "Rust")])
+        .build(DbBackend::Postgres);
+    assert_eq!(
+        statement.values,
+        Some(Values(vec![1.into(), 3.into(), "Rust".into()]))
+    );
+}
+
+#[test]
+fn fk_fields_without_id_suffix_and_fields_named_like_lookups_are_resolved() {
+    let direct = models::NamedForeignKey::objects()
+        .filter(("author__gte", 3))
+        .build(DbBackend::Postgres);
+    assert!(!direct.sql.contains("JOIN"));
+    assert!(direct
+        .sql
+        .ends_with(r#""named_foreign_keys"."author" >= $1"#));
+    let nested = models::NamedForeignKey::objects()
+        .filter(("author__name__iexact", "Ada"))
+        .build(DbBackend::Postgres);
+    assert_eq!(nested.sql.matches("LEFT JOIN").count(), 1);
+    assert!(nested.sql.contains(r#""__djl0"."name" ILIKE $1"#));
+    let keyword = models::KeywordReference::objects()
+        .filter(("record__exact", "yes"))
+        .build(DbBackend::Postgres);
+    assert!(keyword.sql.ends_with(r#""__djl0"."exact" = $1"#));
+    let keyword = models::KeywordReference::objects()
+        .filter(("record__year__gte", 2026))
+        .build(DbBackend::Postgres);
+    assert!(keyword.sql.ends_with(r#""__djl0"."year" >= $1"#));
+}
+
+#[tokio::test]
+async fn m2m_prefetch_bounds_both_link_and_target_parameter_batches() {
+    let parents: Vec<_> = (1..=1001i64)
+        .map(|id| row(vec![id.into(), Value::BigInt(None)]))
+        .collect();
+    let links: Vec<_> = (1..=1001i64)
+        .map(|id| row(vec![id.into(), id.into(), (id + 2000).into()]))
+        .collect();
+    let targets: Vec<_> = (2001..=3001i64)
+        .map(|id| row(vec![id.into(), Value::BigInt(None)]))
+        .collect();
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([
+            parents,
+            links[..1000].to_vec(),
+            links[1000..].to_vec(),
+            targets[..1000].to_vec(),
+            targets[1000..].to_vec(),
+        ])
+        .into_connection();
+    let nodes = Node::objects()
+        .prefetch_related("following")
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 1001);
+    assert_eq!(nodes[0].related_many("following")[0].get::<i64>("id"), 2001);
+    assert_eq!(
+        nodes[1000].related_many("following")[0].get::<i64>("id"),
+        3001
+    );
+    assert_eq!(db.into_transaction_log().len(), 5);
+}
+
+#[tokio::test]
+async fn nested_m2m_prefetch_populates_each_collection() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([
+            vec![row(vec![1i64.into(), Value::BigInt(None)])],
+            vec![row(vec![1i64.into(), 1i64.into(), 2i64.into()])],
+            vec![row(vec![2i64.into(), Value::BigInt(None)])],
+            vec![row(vec![2i64.into(), 2i64.into(), 3i64.into()])],
+            vec![row(vec![3i64.into(), Value::BigInt(None)])],
+        ])
+        .into_connection();
+    let nodes = Node::objects()
+        .prefetch_related("following__following")
+        .all_on(&db)
+        .await
+        .unwrap();
+    let following = &nodes[0].related_many("following")[0];
+    assert_eq!(following.get::<i64>("id"), 2);
+    assert_eq!(following.related_many("following")[0].get::<i64>("id"), 3);
+    assert_eq!(db.into_transaction_log().len(), 5);
+}
