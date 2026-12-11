@@ -109,6 +109,51 @@ and `default_value`, are forwarded. Ignored fields are excluded from database
 metadata. Conditional compilation is supported for whole models, rather than
 individual fields; model-level `cfg_attr` is not supported yet.
 
+Model field types are available directly from `djorm`, for example
+`pub published: djorm::DateTime` or `use djorm::{Date, DateTime, Time};`.
+These are the same types as SeaORM's prelude:
+
+| Type | Value |
+| --- | --- |
+| `djorm::Date` | Date without a time. |
+| `djorm::Time` | Time without a date. |
+| `djorm::DateTime` | Date and time without a timezone. |
+| `djorm::DateTimeWithTimeZone` | Date and time with a fixed UTC offset. |
+| `djorm::DateTimeUtc` | Date and time in UTC. |
+| `djorm::DateTimeLocal` | Date and time in the local timezone. |
+| `djorm::Json` | JSON value (`serde_json::Value`). |
+| `djorm::Uuid` | UUID (`uuid::Uuid`). |
+| `djorm::Decimal` | Fixed-precision decimal (`rust_decimal::Decimal`). |
+| `djorm::BigDecimal` | Arbitrary-precision decimal (`bigdecimal::BigDecimal`). |
+
+The equivalent `ChronoDate`, `ChronoTime`, `ChronoDateTime`,
+`ChronoDateTimeWithTimeZone`, `ChronoDateTimeUtc`, and `ChronoDateTimeLocal`
+names are also available directly from `djorm`. Primitive Rust types such as
+`String`, `bool`, and integers are used as usual, and `Option<T>` makes any
+supported field type nullable.
+
+JSON, UUID, and both decimal types are enabled by default:
+
+```rust
+#[djorm::model(app = "catalog", table = "products")]
+pub struct Product {
+    #[primary_key]
+    pub id: djorm::Uuid,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub metadata: djorm::Json,
+    #[sea_orm(column_type = "Decimal(Some((12, 2)))")]
+    pub price: djorm::Decimal,
+    pub precise_price: Option<djorm::BigDecimal>,
+}
+```
+
+UUID primary keys do not auto-increment; supply a UUID when inserting a row.
+`JsonBinary` selects PostgreSQL JSONB, which supports JSON equality filters.
+Decimal values can be parsed from strings to preserve their precision, for
+example `"19.95".parse::<djorm::Decimal>()?`. JSON, UUID, and decimal values
+can be passed directly to `filter` and `lookup`, including `Option<T>` values
+for nullable fields.
+
 ## Dynamic lookup
 
 ```rust
@@ -298,7 +343,7 @@ Declare M2M relations on the model, with an explicit intermediary model:
 pub struct Article {
     pub title: String,
     pub score: i32,
-    pub published: djorm::sea_orm::prelude::DateTime,
+    pub published: djorm::DateTime,
     #[foreign_key("demo.User", related_name = "articles")]
     pub author_id: i64,
 }
@@ -406,7 +451,8 @@ let query = Article::objects().filter([
 ]);
 ```
 
-Chrono dates, times, and datetimes are supported through SeaORM's `prelude`.
+Native date/time values use `djorm::Date`, `djorm::Time`, `djorm::DateTime`, and
+the timezone-aware variants listed above.
 Date/time string values are bound and cast to the appropriate PostgreSQL type;
 invalid date/time values or regex patterns produce a database `DbErr` at
 execution. Timezone-aware extraction/casting uses the PostgreSQL session's

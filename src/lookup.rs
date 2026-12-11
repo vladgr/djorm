@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use sea_orm::prelude::{Date, DateTime, DateTimeLocal, DateTimeUtc, DateTimeWithTimeZone, Time};
 use sea_orm::sea_query::{
     Alias, Condition, Expr, ExprTrait, IntoCondition, JoinType, SelectStatement, SimpleExpr,
 };
 use sea_orm::{ColumnType, Value};
 
-use crate::{Model, Registry, Relation};
+use crate::{
+    BigDecimal, Date, DateTime, DateTimeLocal, DateTimeUtc, DateTimeWithTimeZone, Decimal, Json, Model,
+    Registry, Relation, Time, Uuid,
+};
 
 /// A scalar for ordinary comparisons, or a list for in and inclusive range.
 /// Use Scalar(value.into()) for additional SeaORM value types.
@@ -48,6 +50,10 @@ scalar_values!(
     DateTimeUtc,
     DateTimeLocal,
     DateTimeWithTimeZone,
+    Json,
+    Uuid,
+    Decimal,
+    BigDecimal,
 );
 
 impl From<&String> for LookupValue {

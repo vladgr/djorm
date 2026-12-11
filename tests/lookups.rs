@@ -1,15 +1,12 @@
 use std::collections::BTreeMap;
 
-use djorm::sea_orm::prelude::{Date, DateTime, DateTimeWithTimeZone, Time};
 use djorm::sea_orm::sea_query::{Condition, Expr, Order};
-use djorm::sea_orm::{
-    ColumnTrait, DbBackend, MockDatabase, QuerySelect, QueryTrait, Value, Values,
+use djorm::sea_orm::{ColumnTrait, DbBackend, MockDatabase, QuerySelect, QueryTrait, Value, Values};
+use djorm::{
+    get_model, lookup, Date, DateTimeWithTimeZone, Lookup, LookupValue, Registry, RelationKind, Time,
 };
-use djorm::{get_model, lookup, Lookup, LookupValue, Registry, RelationKind};
 
 mod models {
-    use super::*;
-
     #[djorm::model(app = "lookups", table = "authors")]
     pub struct Author {
         pub name: String,
@@ -25,10 +22,10 @@ mod models {
         #[sea_orm(column_name = "headline")]
         pub title: String,
         pub score: i32,
-        pub published: DateTime,
-        pub day: Date,
-        pub clock: Time,
-        pub zoned: DateTimeWithTimeZone,
+        pub published: djorm::DateTime,
+        pub day: djorm::Date,
+        pub clock: djorm::Time,
+        pub zoned: djorm::DateTimeWithTimeZone,
         pub active: bool,
         #[foreign_key(Author, related_name = "entries")]
         #[sea_orm(column_name = "writer_id")]
