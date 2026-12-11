@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
 use djorm::sea_orm::sea_query::{Condition, Expr, Order};
-use djorm::sea_orm::{ColumnTrait, DbBackend, MockDatabase, QuerySelect, QueryTrait, Value, Values};
+use djorm::sea_orm::{
+    ColumnTrait, DbBackend, MockDatabase, QuerySelect, QueryTrait, Value, Values,
+};
 use djorm::{
-    get_model, lookup, Date, DateTimeWithTimeZone, Lookup, LookupValue, Registry, RelationKind, Time,
+    get_model, lookup, Date, DateTimeWithTimeZone, Lookup, LookupValue, Registry, RelationKind,
+    Time, F,
 };
 
 mod models {
@@ -768,6 +771,336 @@ fn fk_fields_without_id_suffix_and_fields_named_like_lookups_are_resolved() {
         .filter(("record__year__gte", 2026))
         .build(DbBackend::Postgres);
     assert!(keyword.sql.ends_with(r#""__djl0"."year" >= $1"#));
+}
+
+#[test]
+fn f_references_compare_fields_on_typed_and_dynamic_queries() {
+    for (suffix, operator) in [
+        ("exact", "="),
+        ("gt", ">"),
+        ("gte", ">="),
+        ("lt", "<"),
+        ("lte", "<="),
+    ] {
+        let path = format!("score__{suffix}");
+        let reference = F(String::from("author__age"));
+        let queries = [
+            Entry::objects()
+                .filter((&path, &reference))
+                .build(DbBackend::Postgres),
+            get_model("lookups", "Entry")
+                .objects()
+                .filter((&path, reference))
+                .build(DbBackend::Postgres),
+        ];
+        for statement in queries {
+            assert!(
+                statement
+                    .sql
+                    .ends_with(&format!(r#""entries"."score" {operator} "__djl0"."age""#)),
+                "{}",
+                statement.sql
+            );
+            assert_eq!(statement.sql.matches("LEFT JOIN").count(), 1);
+            assert!(values(&statement).is_empty());
+        }
+    }
+    assert!(build("score__gt", F("pk"))
+        .sql
+        .ends_with(r#""entries"."score" > "entries"."id""#));
+}
+
+#[test]
+fn f_foreign_keys_use_stored_columns_and_preserve_null_comparisons() {
+    let statement = build("author_id", F("reviewer"));
+    assert!(!statement.sql.contains("JOIN"));
+    assert!(statement
+        .sql
+        .ends_with(r#""entries"."writer_id" = "entries"."reviewer_id""#));
+    assert!(!statement.sql.contains("IS NULL"));
+    let named = models::NamedForeignKey::objects()
+        .filter(("id", F("author")))
+        .build(DbBackend::Postgres);
+    assert!(!named.sql.contains("JOIN"));
+    assert!(named
+        .sql
+        .ends_with(r#""named_foreign_keys"."id" = "named_foreign_keys"."author""#));
+    let keyword = models::KeywordReference::objects()
+        .filter(("record__exact", F("record__exact")))
+        .build(DbBackend::Postgres);
+    assert_eq!(keyword.sql.matches("LEFT JOIN").count(), 1);
+    assert!(keyword
+        .sql
+        .ends_with(r#""__djl0"."exact" = "__djl0"."exact""#));
+}
+
+#[test]
+fn f_arithmetic_preserves_operand_order_grouping_and_bound_constants() {
+    for (expression, expected, bound) in [
+        (F("score") + 2, r#""entries"."score" + $1"#, vec![2.into()]),
+        (F("score") - 2, r#""entries"."score" - $1"#, vec![2.into()]),
+        (F("score") * 2, r#""entries"."score" * $1"#, vec![2.into()]),
+        (F("score") / 2, r#""entries"."score" / $1"#, vec![2.into()]),
+        (F("score") % 2, r#""entries"."score" % $1"#, vec![2.into()]),
+        (2 + F("score"), r#"$1 + "entries"."score""#, vec![2.into()]),
+        (2 - F("score"), r#"$1 - "entries"."score""#, vec![2.into()]),
+        (2 * F("score"), r#"$1 * "entries"."score""#, vec![2.into()]),
+        (2 / F("score"), r#"$1 / "entries"."score""#, vec![2.into()]),
+        (2 % F("score"), r#"$1 % "entries"."score""#, vec![2.into()]),
+        (-F("score"), r#"-("entries"."score")"#, vec![]),
+        (
+            F("score").pow(2),
+            r#"POWER("entries"."score", $1)"#,
+            vec![2.into()],
+        ),
+        (
+            (F("score") + 2) * (F("pk") - 3),
+            r#"("entries"."score" + $1) * ("entries"."id" - $2)"#,
+            vec![2.into(), 3.into()],
+        ),
+        (
+            F("score") - (F("pk") - 3),
+            r#""entries"."score" - ("entries"."id" - $1)"#,
+            vec![3.into()],
+        ),
+    ] {
+        let statement = build("score__gt", expression);
+        assert!(
+            statement.sql.contains(expected),
+            "{expected}: {}",
+            statement.sql
+        );
+        assert_eq!(values(&statement), bound);
+    }
+    let reusable = F("score");
+    let statement = build("score__gte", &reusable + &reusable);
+    assert!(statement
+        .sql
+        .ends_with(r#""entries"."score" >= "entries"."score" + "entries"."score""#));
+}
+
+#[test]
+fn f_supports_integer_bitwise_operations_and_boolean_negation() {
+    for (expression, operator) in [
+        (F("score") & 2, "&"),
+        (F("score") | 2, "|"),
+        (F("score") ^ 2, "#"),
+        (F("score") << 2, "<<"),
+        (F("score") >> 2, ">>"),
+    ] {
+        let statement = build("score", expression);
+        assert!(
+            statement
+                .sql
+                .contains(&format!(r#""entries"."score" {operator} $1"#)),
+            "{}",
+            statement.sql
+        );
+        assert_eq!(values(&statement), &[2.into()]);
+    }
+    let statement = build("active", !F("active"));
+    assert!(
+        statement.sql.contains(r#"NOT "entries"."active""#),
+        "{}",
+        statement.sql
+    );
+    assert!(values(&statement).is_empty());
+    for (expression, expected) in [
+        (F("active"), r#"WHERE "entries"."active""#),
+        (!F("active"), r#"WHERE NOT "entries"."active""#),
+    ] {
+        let typed = Entry::objects()
+            .filter(expression.clone())
+            .build(DbBackend::Postgres);
+        let dynamic = Entry::metadata()
+            .objects()
+            .filter(expression)
+            .build(DbBackend::Postgres);
+        assert!(typed.sql.ends_with(expected), "{}", typed.sql);
+        assert!(dynamic.sql.ends_with(expected), "{}", dynamic.sql);
+    }
+    assert!(Entry::objects().try_filter(F("score")).is_err());
+    assert!(Entry::metadata().objects().try_filter(F("title")).is_err());
+}
+
+#[test]
+fn f_references_share_group_joins_and_keep_chained_groups_separate() {
+    let grouped = Entry::objects()
+        .filter([
+            lookup("tags__age__gt", F("tags__owner__age")),
+            lookup("score__gte", F("tags__age") + F("author__age")),
+        ])
+        .build(DbBackend::Postgres);
+    assert_eq!(grouped.sql.matches("LEFT JOIN").count(), 4);
+    assert!(grouped.sql.contains(r#""__djl1"."age" > "__djl2"."age""#));
+    assert!(grouped.sql.contains(r#""__djl1"."age" + "__djl3"."age""#));
+    let chained = Entry::objects()
+        .filter(("tags__age__gt", F("tags__owner__age")))
+        .filter(("tags__age__lt", F("tags__owner__age") + 10))
+        .build(DbBackend::Postgres);
+    assert_eq!(chained.sql.matches("LEFT JOIN").count(), 6);
+    assert!(chained
+        .sql
+        .contains(r#""__djl4"."age" < "__djl5"."age" + $1"#));
+    let reverse = Author::objects()
+        .filter(("age__gte", F("entries__score")))
+        .build(DbBackend::Postgres);
+    assert_eq!(reverse.sql.matches("LEFT JOIN").count(), 1);
+    let collision = AliasCollision::objects()
+        .filter(("author__name", F("author__name")))
+        .build(DbBackend::Postgres);
+    assert_eq!(collision.sql.matches("LEFT JOIN").count(), 1);
+    assert!(collision
+        .sql
+        .ends_with(r#""__djl1"."name" = "__djl1"."name""#));
+}
+
+#[test]
+fn f_resolves_date_transforms_on_both_sides() {
+    let statement = build("day", F("published__date"));
+    assert!(statement
+        .sql
+        .ends_with(r#""entries"."day" = CAST("entries"."published" AS date)"#));
+    let statement = build(
+        "published__year__gte",
+        F("author__entries__published__year") + 1,
+    );
+    assert!(statement
+        .sql
+        .contains(r#"EXTRACT(year FROM "entries"."published")"#));
+    assert!(statement
+        .sql
+        .contains(r#"EXTRACT(year FROM "__djl1"."published")"#));
+    assert!(statement.sql.contains("+ $1"));
+    assert_eq!(values(&statement), &[1.into()]);
+}
+
+#[test]
+fn f_text_lookups_escape_referenced_patterns_in_sql() {
+    for (suffix, operator) in [
+        ("contains", " LIKE "),
+        ("icontains", " ILIKE "),
+        ("startswith", " LIKE "),
+        ("istartswith", " ILIKE "),
+        ("endswith", " LIKE "),
+        ("iendswith", " ILIKE "),
+    ] {
+        let statement = build(&format!("title__{suffix}"), F("author__name"));
+        assert!(statement.sql.contains(operator), "{}", statement.sql);
+        assert!(statement
+            .sql
+            .contains(r#"REPLACE(REPLACE(REPLACE("__djl0"."name", CHR(92)"#));
+        assert!(statement.sql.contains("ESCAPE E'\\\\'"));
+        assert!(values(&statement).is_empty());
+    }
+    assert!(build("title__iexact", F("author__name"))
+        .sql
+        .ends_with(r#"LOWER("entries"."headline") = LOWER("__djl0"."name")"#));
+    assert!(build("title__regex", F("author__name"))
+        .sql
+        .ends_with(r#""entries"."headline" ~ "__djl0"."name""#));
+    assert!(build("title__iregex", F("author__name"))
+        .sql
+        .ends_with(r#""entries"."headline" ~* "__djl0"."name""#));
+    assert!(build("title__search", F("author__name"))
+        .sql
+        .contains(r#"plainto_tsquery("__djl0"."name")"#));
+}
+
+#[test]
+fn invalid_f_references_and_operations_fail_before_execution() {
+    for invalid in [
+        lookup("score", F("")),
+        lookup("score", F("score__")),
+        lookup("score", F("missing")),
+        lookup("score", F("author__missing")),
+        lookup("score", F("score\0")),
+        lookup("score", F("score__gte")),
+        lookup("score", F("score__year")),
+        lookup("score", F("title")),
+        lookup("score", F("title") + 1),
+        lookup("score", F("score") + "bad"),
+        lookup("score", F("score") + [1, 2]),
+        lookup("score", F("score") + None::<i32>),
+        lookup("score", -F("title")),
+        lookup("score", !F("score")),
+        lookup("score", F("score") & 1.5),
+        lookup("score", F("score").pow(2) & 3),
+        lookup("score", F("score") % 1.5),
+        lookup("score", F("title").pow(2)),
+        lookup("score__in", F("score")),
+        lookup("score__range", F("score")),
+        lookup("active__isnull", F("active")),
+        lookup("title__icontains", F("score")),
+    ] {
+        let error = Entry::objects().try_filter(invalid.clone()).unwrap_err();
+        assert_eq!(error.path, invalid.path);
+        assert_eq!(error.model, "lookups.Entry");
+        assert!(get_model("lookups", "Entry")
+            .objects()
+            .try_filter(invalid)
+            .is_err());
+    }
+    let error = Entry::objects()
+        .try_filter(("score__gt", F("author__missing")))
+        .unwrap_err();
+    assert!(error.reason.contains("author__missing"));
+}
+
+#[test]
+fn f_expressions_use_the_supplied_registry_and_leave_clones_unchanged() {
+    let registry = Registry::from_models([
+        Entry::metadata(),
+        Author::metadata(),
+        EntryTag::metadata(),
+        Tag::metadata(),
+    ])
+    .unwrap();
+    let base = registry.objects(Entry::metadata());
+    let filtered = base
+        .clone()
+        .filter(("score__gt", F("tags__owner__age") + 1));
+    assert!(!base.build(DbBackend::Postgres).sql.contains("JOIN"));
+    assert_eq!(
+        filtered
+            .build(DbBackend::Postgres)
+            .sql
+            .matches("LEFT JOIN")
+            .count(),
+        3
+    );
+    assert!(djorm::db::get().is_err());
+}
+
+#[tokio::test]
+async fn f_filters_preserve_typed_rows_and_dynamic_record_loading() {
+    let author: BTreeMap<String, Value> = [
+        ("id", 1i64.into()),
+        ("name", "Alice".into()),
+        ("age", 20.into()),
+        ("code", "a".into()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.into(), value))
+    .collect();
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([vec![author], vec![entry_row(42)]])
+        .into_connection();
+    let authors: Vec<Author> = Author::objects()
+        .filter(("age__gt", F("entries__score") + 1))
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(authors[0].name, "Alice");
+    let records = get_model("lookups", "Entry")
+        .objects()
+        .filter(("score__gt", F("author__age") + 2))
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(records[0].to_model::<Entry>().unwrap().id, 42);
+    assert!(!records[0].is_loaded("author"));
+    assert_eq!(db.into_transaction_log().len(), 2);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use djorm::sea_orm::{ColumnType, DbBackend, MockDatabase, QueryTrait, Value};
-use djorm::{lookup, BigDecimal, Decimal, Json, Uuid};
+use djorm::{lookup, BigDecimal, Decimal, Json, Uuid, F};
 
 #[djorm::model(app = "catalog", table = "products")]
 pub struct Product {
@@ -110,6 +110,22 @@ fn native_values_support_lists_ranges_and_nulls() {
             product.price.into(),
             Json::Null.into(),
         ]
+    );
+}
+
+#[test]
+fn f_arithmetic_accepts_decimal_fields_and_constants_without_precision_loss() {
+    let amount: BigDecimal = "0.12345678901234567890123456789".parse().unwrap();
+    let query = Product::objects()
+        .filter([
+            lookup("price__gte", F("price") + Decimal::new(1, 2)),
+            lookup("precise_price__gte", amount.clone() + F("price")),
+            lookup("price__lt", F("precise_price") - F("price")),
+        ])
+        .build(DbBackend::Postgres);
+    assert_eq!(
+        query.values.unwrap().0,
+        vec![Decimal::new(1, 2).into(), amount.into()]
     );
 }
 

@@ -477,6 +477,73 @@ Semantics reference: [Django field lookups](https://docs.djangoproject.com/en/5.
 [multi-valued relationship filters](https://docs.djangoproject.com/en/5.2/topics/db/queries/#spanning-multi-valued-relationships),
 and [PostgreSQL full-text search](https://docs.djangoproject.com/en/5.2/ref/contrib/postgres/search/#the-search-lookup).
 
+## F() field expressions
+
+`F("field")` references a database column instead of a Rust value. Use it in
+typed or dynamic filters to compare fields and compute values in PostgreSQL:
+
+```rust
+use djorm::{lookup, F};
+
+#[djorm::model(app = "demo", table = "companies")]
+pub struct Company {
+    pub employees: i32,
+    pub chairs: i32,
+    pub name: String,
+    pub search_name: String,
+    pub active: bool,
+}
+
+let companies = Company::objects()
+    .filter(("employees__gt", F("chairs") * 2))
+    .all().await?;
+
+let query = djorm::get_model("demo", "Company").objects().filter([
+    lookup("employees__gte", F("chairs") + 10),
+    lookup("name__icontains", F("search_name")),
+]);
+
+let inactive = Company::objects().filter(!F("active"));
+```
+
+Paths use Rust field names, including `pk`, related fields such as
+`F("author__age")`, and date/time transforms such as `F("published__year")`.
+SQL uses the registered column names. A terminal foreign-key reference such as
+`F("author")` uses the stored key value without joining the target table.
+Related paths share the same LEFT JOINs as other conditions in that filter
+call; chained filter calls create separate join groups.
+
+| Operation | Example |
+| --- | --- |
+| Compare fields | `("employees__gt", F("chairs"))` |
+| Numeric arithmetic | `F("chairs") + 2`, `F("chairs") - F("employees")`, `F("chairs") * 2`, `F("chairs") / 2`, `F("chairs") % 2` |
+| Constants on the left | `10 - F("chairs")` |
+| Grouping and negation | `(F("chairs") + 2) * 3`, `-F("chairs")` |
+| Power | `F("chairs").pow(2)` |
+| Integer bitwise operations | `F("chairs") & 3`, `F("chairs") \| 1`, `F("chairs") ^ 1`, `F("chairs") << 1`, `F("chairs") >> 1` |
+| Boolean filters | `.filter(F("active"))`, `.filter(!F("active"))` |
+
+Arithmetic supports integers, floats, `Decimal`, and `BigDecimal`. Modulo
+requires integer or decimal operands; bitwise operations require integers.
+PostgreSQL applies its arithmetic rules, including integer division. Numeric
+constants are bound parameters, and parentheses preserve expression grouping.
+Expressions can be cloned or borrowed when reused, for example
+`let chairs = F("chairs");` followed by `("employees__gt", &chairs + 2)`.
+
+The comparison lookups (`exact`, `gt`, `gte`, `lt`, `lte`) accept field
+expressions. Text lookups also accept text expressions; `contains`,
+`startswith`, `endswith`, and their case-insensitive forms escape wildcard
+characters in the referenced field inside SQL. NULL field values follow SQL
+comparison semantics. Use `("field__isnull", true)` to test for NULL explicitly.
+
+Expressions currently apply to filter values and boolean filters. `in`,
+`range`, and `isnull` retain their literal-value forms. Field paths, transforms,
+and operand types are validated when adding a filter; `try_filter` returns a
+`FilterError` for invalid expressions. Construction and SQL inspection stay
+lazy and require no configured database.
+
+Semantics reference: [Django F() expressions](https://docs.djangoproject.com/en/5.2/ref/models/expressions/#f-expressions).
+
 ## select_related and prefetch_related
 
 Rust uses an array for multiple paths. A single string, slices, and vectors of

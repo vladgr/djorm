@@ -3,21 +3,24 @@ use std::error::Error;
 use std::fmt;
 
 use sea_orm::sea_query::{
-    Alias, Condition, Expr, ExprTrait, IntoCondition, JoinType, SelectStatement, SimpleExpr,
+    Alias, BinOper, Condition, Expr, ExprTrait, IntoCondition, JoinType, SelectStatement,
+    SimpleExpr,
 };
 use sea_orm::{ColumnType, Value};
 
+use crate::expression::ExpressionNode;
 use crate::{
-    BigDecimal, Date, DateTime, DateTimeLocal, DateTimeUtc, DateTimeWithTimeZone, Decimal, Json, Model,
-    Registry, Relation, Time, Uuid,
+    BigDecimal, Date, DateTime, DateTimeLocal, DateTimeUtc, DateTimeWithTimeZone, Decimal,
+    FieldExpression, Json, Model, Registry, Relation, RelationKind, Time, Uuid,
 };
 
-/// A scalar for ordinary comparisons, or a list for in and inclusive range.
+/// A scalar or field expression for comparisons, or a list for in and range.
 /// Use Scalar(value.into()) for additional SeaORM value types.
 #[derive(Clone, Debug)]
 pub enum LookupValue {
     Scalar(Value),
     List(Vec<Value>),
+    Expression(FieldExpression),
 }
 
 macro_rules! scalar_values {
@@ -143,6 +146,7 @@ impl<P: AsRef<str>, V: Into<LookupValue>> From<(P, V)> for Lookup {
 pub enum Filter {
     Condition(Condition),
     Lookups(Vec<Lookup>),
+    Expression(FieldExpression),
 }
 
 pub trait IntoFilter {
@@ -162,6 +166,16 @@ impl IntoFilter for Condition {
 impl IntoFilter for SimpleExpr {
     fn into_filter(self) -> Filter {
         Filter::Condition(self.into_condition())
+    }
+}
+impl IntoFilter for FieldExpression {
+    fn into_filter(self) -> Filter {
+        Filter::Expression(self)
+    }
+}
+impl IntoFilter for &FieldExpression {
+    fn into_filter(self) -> Filter {
+        Filter::Expression(self.clone())
     }
 }
 impl IntoFilter for Lookup {
@@ -228,36 +242,86 @@ pub(crate) fn apply_filter(
     next_id: &mut usize,
     filter: impl IntoFilter,
 ) -> Result<(), FilterError> {
+    let mut resolver = Resolver {
+        registry,
+        model,
+        statement,
+        next_id,
+        joins: BTreeMap::new(),
+    };
     let lookups = match filter.into_filter() {
         Filter::Condition(condition) => {
-            statement.cond_where(condition);
+            resolver.statement.cond_where(condition);
+            return Ok(());
+        }
+        Filter::Expression(expression) => {
+            let error = |reason| FilterError {
+                path: "F()".into(),
+                model: model.label(),
+                reason,
+            };
+            let (expression, ty) = resolver.expression(&expression).map_err(&error)?;
+            if ty != ColumnType::Boolean {
+                return Err(error(
+                    "a standalone F() filter must produce a boolean".into(),
+                ));
+            }
+            resolver.statement.and_where(expression);
             return Ok(());
         }
         Filter::Lookups(lookups) => lookups,
     };
-    let mut joins = BTreeMap::<Vec<String>, String>::new();
     for lookup in lookups {
         let error = |reason: String| FilterError {
             path: lookup.path.clone(),
             model: model.label(),
             reason,
         };
-        let parts: Vec<_> = lookup.path.split("__").collect();
+        let (expression, column_type, operator) =
+            resolver.field(&lookup.path, true).map_err(&error)?;
+        let condition = match lookup.value {
+            LookupValue::Expression(reference) => {
+                let (right, right_type) = resolver.expression(&reference).map_err(&error)?;
+                compare_expression(expression, &column_type, &operator, right, &right_type)
+            }
+            value => compare(expression, &column_type, &operator, value),
+        }
+        .map_err(&error)?;
+        resolver.statement.and_where(condition);
+    }
+    Ok(())
+}
+
+/// A filter group resolves both sides of every comparison through one join map.
+struct Resolver<'a> {
+    registry: &'a Registry,
+    model: Model,
+    statement: &'a mut SelectStatement,
+    next_id: &'a mut usize,
+    joins: BTreeMap<Vec<String>, String>,
+}
+
+impl Resolver<'_> {
+    fn field(
+        &mut self,
+        path: &str,
+        allow_operator: bool,
+    ) -> Result<(SimpleExpr, ColumnType, String), String> {
+        let parts: Vec<_> = path.split("__").collect();
         if parts
             .iter()
             .any(|part| part.is_empty() || part.contains('\0'))
         {
-            return Err(error(
-                "path segments must be nonempty and contain no NUL characters".into(),
-            ));
+            return Err("path segments must be nonempty and contain no NUL characters".into());
         }
-        let mut current = model;
-        let mut table = model.table_name().to_owned();
+        let mut current = self.model;
+        let mut table = self.model.table_name().to_owned();
         let mut path = Vec::new();
         let mut index = 0;
         let field = loop {
             let segment = parts[index];
-            let relation = registry
+            let relation = self
+                .registry
                 .relations(current)
                 .iter()
                 .find(|relation| relation.name == segment);
@@ -276,7 +340,7 @@ pub(crate) fn apply_filter(
                 }
             }
             let relation = relation.ok_or_else(|| {
-                error(format!(
+                format!(
                     "unknown field or relation '{}.{}'; fields: [{}]; relations: [{}]",
                     current.label(),
                     segment,
@@ -286,20 +350,34 @@ pub(crate) fn apply_filter(
                         .map(|field| field.name)
                         .collect::<Vec<_>>()
                         .join(", "),
-                    registry
+                    self.registry
                         .relations(current)
                         .iter()
                         .map(|relation| relation.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
-                ))
+                )
             })?;
+            // F("author") is the stored FK value, including NULL, without a join.
+            if !allow_operator
+                && index + 1 == parts.len()
+                && relation.kind == RelationKind::BelongsTo
+            {
+                index += 1;
+                break current.get_field(relation.source_field);
+            }
             path.push(segment.to_owned());
-            table = if let Some(alias) = joins.get(&path) {
+            table = if let Some(alias) = self.joins.get(&path) {
                 alias.clone()
             } else {
-                let alias = join_relation(statement, relation, &table, next_id, model.table_name());
-                joins.insert(path.clone(), alias.clone());
+                let alias = join_relation(
+                    self.statement,
+                    relation,
+                    &table,
+                    self.next_id,
+                    self.model.table_name(),
+                );
+                self.joins.insert(path.clone(), alias.clone());
                 alias
             };
             current = relation.target;
@@ -311,7 +389,8 @@ pub(crate) fn apply_filter(
                         .fields()
                         .iter()
                         .any(|field| field.name == parts[index])
-                    && !registry
+                    && !self
+                        .registry
                         .relations(current)
                         .iter()
                         .any(|relation| relation.name == parts[index]))
@@ -330,22 +409,116 @@ pub(crate) fn apply_filter(
         while index < parts.len() {
             let segment = parts[index];
             if is_operator(segment) && index + 1 == parts.len() {
+                if !allow_operator {
+                    return Err(
+                        "F() paths may contain field transforms, but not comparison suffixes"
+                            .into(),
+                    );
+                }
                 operator = segment;
                 index += 1;
                 break;
             }
-            (expression, column_type) =
-                transform(expression, &column_type, segment).map_err(&error)?;
+            (expression, column_type) = transform(expression, &column_type, segment)?;
             index += 1;
         }
         if index != parts.len() {
-            return Err(error("a comparison must be the last path segment".into()));
+            return Err("a comparison must be the last path segment".into());
         }
-        let condition =
-            compare(expression, &column_type, operator, lookup.value).map_err(&error)?;
-        statement.and_where(condition);
+        Ok((expression, column_type, operator.into()))
     }
-    Ok(())
+
+    fn expression(
+        &mut self,
+        expression: &FieldExpression,
+    ) -> Result<(SimpleExpr, ColumnType), String> {
+        match &expression.node {
+            ExpressionNode::Field(path) => self
+                .field(path, false)
+                .map(|(expression, ty, _)| (expression, ty))
+                .map_err(|error| format!("F({path:?}): {error}")),
+            ExpressionNode::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                let (left, left_type) = self.operand(left)?;
+                let (right, right_type) = self.operand(right)?;
+                let bitwise = matches!(
+                    operator,
+                    BinOper::BitAnd
+                        | BinOper::BitOr
+                        | BinOper::LShift
+                        | BinOper::RShift
+                        | BinOper::Custom("#")
+                );
+                if bitwise {
+                    if !is_integer(&left_type) || !is_integer(&right_type) {
+                        return Err("F() bitwise operations require integer operands".into());
+                    }
+                } else if !is_numeric(&left_type) || !is_numeric(&right_type) {
+                    return Err("F() arithmetic requires numeric operands".into());
+                }
+                if *operator == BinOper::Mod && (is_float(&left_type) || is_float(&right_type)) {
+                    return Err("F() modulo requires integer or decimal operands".into());
+                }
+                let mut ty = numeric_result(&left_type, &right_type);
+                // PostgreSQL POWER(integer, integer) returns numeric, so its
+                // result must not be accepted by subsequent bitwise operators.
+                if *operator == BinOper::Custom("^") && is_integer(&ty) {
+                    ty = ColumnType::Decimal(None);
+                }
+                let expression = if *operator == BinOper::Custom("^") {
+                    Expr::cust_with_exprs("POWER($1, $2)", [left, right])
+                } else {
+                    left.binary(*operator, right)
+                };
+                Ok((expression, ty))
+            }
+            ExpressionNode::Negate(inner) => {
+                let (expression, ty) = self.expression(inner)?;
+                if !is_numeric(&ty) {
+                    return Err("F() negation requires a numeric field".into());
+                }
+                Ok((Expr::cust_with_expr("-($1)", expression), ty))
+            }
+            ExpressionNode::Not(inner) => {
+                let (expression, ty) = self.expression(inner)?;
+                if ty != ColumnType::Boolean {
+                    return Err("!F() requires a boolean field".into());
+                }
+                Ok((expression.not(), ty))
+            }
+        }
+    }
+
+    fn operand(&mut self, value: &LookupValue) -> Result<(SimpleExpr, ColumnType), String> {
+        match value {
+            LookupValue::Expression(expression) => self.expression(expression),
+            LookupValue::Scalar(value) => {
+                let ty = match value {
+                    Value::TinyInt(_)
+                    | Value::SmallInt(_)
+                    | Value::Int(_)
+                    | Value::BigInt(_)
+                    | Value::TinyUnsigned(_)
+                    | Value::SmallUnsigned(_)
+                    | Value::Unsigned(_)
+                    | Value::BigUnsigned(_) => ColumnType::BigInteger,
+                    Value::Float(_) | Value::Double(_) => ColumnType::Double,
+                    Value::Decimal(_) | Value::BigDecimal(_) => ColumnType::Decimal(None),
+                    _ => return Err("F() arithmetic requires numeric operands".into()),
+                };
+                if is_null(value) {
+                    return Err("F() arithmetic constants cannot be NULL".into());
+                }
+                Ok((Expr::val(value.clone()).into(), ty))
+            }
+            LookupValue::List(_) => {
+                Err("F() arithmetic requires scalar operands, not lists".into())
+            }
+        }
+    }
 }
 
 fn alias(next_id: &mut usize, root_table: &str) -> String {
@@ -425,6 +598,42 @@ fn is_text(ty: &ColumnType) -> bool {
     )
 }
 
+fn is_integer(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::TinyInteger
+            | ColumnType::SmallInteger
+            | ColumnType::Integer
+            | ColumnType::BigInteger
+            | ColumnType::TinyUnsigned
+            | ColumnType::SmallUnsigned
+            | ColumnType::Unsigned
+            | ColumnType::BigUnsigned
+    )
+}
+
+fn is_numeric(ty: &ColumnType) -> bool {
+    is_integer(ty)
+        || matches!(
+            ty,
+            ColumnType::Float | ColumnType::Double | ColumnType::Decimal(_) | ColumnType::Money(_)
+        )
+}
+
+fn numeric_result(left: &ColumnType, right: &ColumnType) -> ColumnType {
+    if is_float(left) || is_float(right) {
+        ColumnType::Double
+    } else if !is_integer(left) || !is_integer(right) {
+        ColumnType::Decimal(None)
+    } else {
+        ColumnType::BigInteger
+    }
+}
+
+fn is_float(ty: &ColumnType) -> bool {
+    matches!(ty, ColumnType::Float | ColumnType::Double)
+}
+
 fn is_datetime(ty: &ColumnType) -> bool {
     matches!(
         ty,
@@ -480,6 +689,7 @@ fn scalar(value: LookupValue) -> Result<Value, String> {
         LookupValue::List(_) => {
             Err("expected a scalar value; lists are only valid for in and range".into())
         }
+        LookupValue::Expression(_) => Err("expected a literal scalar value".into()),
     }
 }
 
@@ -654,6 +864,96 @@ fn compare(
         "gte" => expr.gte(value),
         "lt" => expr.lt(value),
         "lte" => expr.lte(value),
+        _ => return Err(format!("unknown lookup '{op}'")),
+    })
+}
+
+fn compare_expression(
+    left: SimpleExpr,
+    left_type: &ColumnType,
+    op: &str,
+    right: SimpleExpr,
+    right_type: &ColumnType,
+) -> Result<SimpleExpr, String> {
+    if matches!(op, "in" | "range" | "isnull") {
+        return Err(format!(
+            "{op} requires literal values, not an F() expression"
+        ));
+    }
+    if matches!(
+        op,
+        "iexact"
+            | "contains"
+            | "icontains"
+            | "startswith"
+            | "istartswith"
+            | "endswith"
+            | "iendswith"
+            | "regex"
+            | "iregex"
+            | "search"
+    ) {
+        if !is_text(left_type) || !is_text(right_type) {
+            return Err(format!("{op} requires text fields on both sides"));
+        }
+        if op == "iexact" {
+            return Ok(Expr::cust_with_exprs(
+                "LOWER($1) = LOWER($2)",
+                [left, right],
+            ));
+        }
+        if op == "search" {
+            return Ok(Expr::cust_with_exprs(
+                "to_tsvector(COALESCE($1, '')) @@ plainto_tsquery($2)",
+                [left, right],
+            ));
+        }
+        if op == "regex" || op == "iregex" {
+            return Ok(Expr::cust_with_exprs(
+                if op == "regex" { "$1 ~ $2" } else { "$1 ~* $2" },
+                [left, right],
+            ));
+        }
+        // Escape the referenced value in SQL, before adding lookup wildcards.
+        // CHR(92) avoids depending on PostgreSQL's string-literal escape setting.
+        let escaped = Expr::cust_with_expr(
+            "REPLACE(REPLACE(REPLACE($1, CHR(92), CHR(92) || CHR(92)), '%', CHR(92) || '%'), '_', CHR(92) || '_')",
+            right,
+        );
+        let pattern = Expr::cust_with_expr(
+            match op {
+                "contains" | "icontains" => "('%' || $1 || '%')",
+                "startswith" | "istartswith" => "($1 || '%')",
+                "endswith" | "iendswith" => "('%' || $1)",
+                _ => unreachable!("text lookups handled above"),
+            },
+            escaped,
+        );
+        return Ok(Expr::cust_with_exprs(
+            if op.starts_with('i') {
+                "$1 ILIKE $2 ESCAPE E'\\\\'"
+            } else {
+                "$1 LIKE $2 ESCAPE E'\\\\'"
+            },
+            [left, pattern],
+        ));
+    }
+    let compatible = left_type == right_type
+        || (is_numeric(left_type) && is_numeric(right_type))
+        || (is_text(left_type) && is_text(right_type))
+        || ((*left_type == ColumnType::Date || is_datetime(left_type))
+            && (*right_type == ColumnType::Date || is_datetime(right_type)));
+    if !compatible {
+        return Err(format!(
+            "incompatible field types: {left_type:?} and {right_type:?}"
+        ));
+    }
+    Ok(match op {
+        "exact" => left.eq(right),
+        "gt" => left.gt(right),
+        "gte" => left.gte(right),
+        "lt" => left.lt(right),
+        "lte" => left.lte(right),
         _ => return Err(format!("unknown lookup '{op}'")),
     })
 }
