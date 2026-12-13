@@ -147,6 +147,9 @@ pub enum Filter {
     Condition(Condition),
     Lookups(Vec<Lookup>),
     Expression(FieldExpression),
+    All(Vec<Filter>),
+    Any(Vec<Filter>),
+    Not(Box<Filter>),
 }
 
 pub trait IntoFilter {
@@ -156,6 +159,11 @@ pub trait IntoFilter {
 impl IntoFilter for Filter {
     fn into_filter(self) -> Filter {
         self
+    }
+}
+impl IntoFilter for () {
+    fn into_filter(self) -> Filter {
+        Filter::Lookups(Vec::new())
     }
 }
 impl IntoFilter for Condition {
@@ -249,45 +257,8 @@ pub(crate) fn apply_filter(
         next_id,
         joins: BTreeMap::new(),
     };
-    let lookups = match filter.into_filter() {
-        Filter::Condition(condition) => {
-            resolver.statement.cond_where(condition);
-            return Ok(());
-        }
-        Filter::Expression(expression) => {
-            let error = |reason| FilterError {
-                path: "F()".into(),
-                model: model.label(),
-                reason,
-            };
-            let (expression, ty) = resolver.expression(&expression).map_err(&error)?;
-            if ty != ColumnType::Boolean {
-                return Err(error(
-                    "a standalone F() filter must produce a boolean".into(),
-                ));
-            }
-            resolver.statement.and_where(expression);
-            return Ok(());
-        }
-        Filter::Lookups(lookups) => lookups,
-    };
-    for lookup in lookups {
-        let error = |reason: String| FilterError {
-            path: lookup.path.clone(),
-            model: model.label(),
-            reason,
-        };
-        let (expression, column_type, operator) =
-            resolver.field(&lookup.path, true).map_err(&error)?;
-        let condition = match lookup.value {
-            LookupValue::Expression(reference) => {
-                let (right, right_type) = resolver.expression(&reference).map_err(&error)?;
-                compare_expression(expression, &column_type, &operator, right, &right_type)
-            }
-            value => compare(expression, &column_type, &operator, value),
-        }
-        .map_err(&error)?;
-        resolver.statement.and_where(condition);
+    if let Some(condition) = resolver.filter(filter.into_filter())? {
+        resolver.statement.cond_where(condition);
     }
     Ok(())
 }
@@ -302,6 +273,66 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
+    fn filter(&mut self, filter: Filter) -> Result<Option<Condition>, FilterError> {
+        match filter {
+            Filter::Condition(condition) => Ok(Some(condition)),
+            Filter::Expression(expression) => {
+                let model = self.model;
+                let error = |reason| FilterError {
+                    path: "F()".into(),
+                    model: model.label(),
+                    reason,
+                };
+                let (expression, ty) = self.expression(&expression).map_err(&error)?;
+                if ty != ColumnType::Boolean {
+                    return Err(error(
+                        "a standalone F() filter must produce a boolean".into(),
+                    ));
+                }
+                Ok(Some(expression.into_condition()))
+            }
+            Filter::Lookups(lookups) => {
+                let mut condition = Condition::all();
+                for lookup in lookups {
+                    condition = condition.add(self.lookup(lookup)?);
+                }
+                Ok((!condition.is_empty()).then_some(condition))
+            }
+            Filter::All(filters) => self.filter_group(filters, Condition::all()),
+            Filter::Any(filters) => self.filter_group(filters, Condition::any()),
+            Filter::Not(filter) => Ok(self.filter(*filter)?.map(Condition::not)),
+        }
+    }
+
+    fn filter_group(
+        &mut self,
+        filters: Vec<Filter>,
+        mut condition: Condition,
+    ) -> Result<Option<Condition>, FilterError> {
+        for filter in filters {
+            condition = condition.add_option(self.filter(filter)?);
+        }
+        Ok((!condition.is_empty()).then_some(condition))
+    }
+
+    fn lookup(&mut self, lookup: Lookup) -> Result<SimpleExpr, FilterError> {
+        let model = self.model;
+        let error = |reason: String| FilterError {
+            path: lookup.path.clone(),
+            model: model.label(),
+            reason,
+        };
+        let (expression, column_type, operator) = self.field(&lookup.path, true).map_err(&error)?;
+        match lookup.value {
+            LookupValue::Expression(reference) => {
+                let (right, right_type) = self.expression(&reference).map_err(&error)?;
+                compare_expression(expression, &column_type, &operator, right, &right_type)
+            }
+            value => compare(expression, &column_type, &operator, value),
+        }
+        .map_err(&error)
+    }
+
     fn field(
         &mut self,
         path: &str,

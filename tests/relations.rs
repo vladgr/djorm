@@ -577,9 +577,7 @@ async fn refuses_multiple_rows_for_a_single_object_relation() {
 #[tokio::test]
 async fn propagates_database_and_row_decoding_errors() {
     let db = MockDatabase::new(DbBackend::Postgres)
-        .append_query_errors([djorm::sea_orm::DbErr::Custom(
-            "database unavailable".into(),
-        )])
+        .append_query_errors([djorm::sea_orm::DbErr::Custom("database unavailable".into())])
         .into_connection();
     let error = Article::objects()
         .select_related("author")

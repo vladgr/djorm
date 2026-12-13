@@ -419,8 +419,9 @@ let query = query.filter((path, 20));
 Conditions in a group are ANDed and share joins, so the **same related object**
 must satisfy both tag conditions above. Chained `filter(...)` calls use separate
 joins and can match different objects in a collection. Arrays of tuples work for
-homogeneous values; `Vec<Lookup>` supports groups assembled at runtime. SeaQuery
-`Condition` and `SimpleExpr` remain accepted for native AND/OR expressions.
+homogeneous values; `Vec<Lookup>` supports groups assembled at runtime. Use
+`Q(...)` below to compose these lookups with AND, OR, and NOT. SeaQuery
+`Condition` and `SimpleExpr` remain accepted for native expressions.
 
 Supported lookups:
 
@@ -476,6 +477,59 @@ errors explicitly. Arbitrary runtime strings receive no compile-time validation.
 Semantics reference: [Django field lookups](https://docs.djangoproject.com/en/5.2/ref/models/querysets/#field-lookups),
 [multi-valued relationship filters](https://docs.djangoproject.com/en/5.2/topics/db/queries/#spanning-multi-valued-relationships),
 and [PostgreSQL full-text search](https://docs.djangoproject.com/en/5.2/ref/contrib/postgres/search/#the-search-lookup).
+
+## Q() conditions
+
+Wrap a filter in `Q(...)`, then use `&` for AND, `|` for OR, and `!` for NOT.
+Both typed managers and dynamic querysets accept the resulting condition:
+
+```rust
+use djorm::{lookup, F, Q};
+
+let query = Article::objects().filter(
+    (Q(("title__startswith", "Rust")) | Q(("title__startswith", "Postgres")))
+        & !Q(("score__lt", 10)),
+);
+
+let condition = Q([
+    lookup("score__gte", F("author__age")),
+    lookup("published__year", 2026),
+]);
+let query = djorm::get_model("demo", "Article").objects()
+    .filter(&condition | Q(("tags__name", "rust")));
+```
+
+`Q(...)` accepts the same inputs as `filter(...)`: a `(path, value)` tuple,
+lookup arrays/vectors/slices, a boolean `F(...)`, or a native SeaQuery condition.
+Lookups inside a group are ANDed. Parentheses preserve grouping; Rust gives `!`
+precedence over `&`, and `&` precedence over `|`. Conditions can be cloned or
+borrowed on either side of an operator, including `!&condition`.
+
+Rust has no optional function arguments, so use `Q(())` or
+`QueryCondition::default()` for an empty condition. It adds no WHERE clause and
+is ignored when combined with `&` or `|`; negating an empty condition leaves it
+empty. This supports assembling filters at runtime:
+
+```rust
+let mut condition = Q(());
+for name in ["rust", "postgres"] {
+    condition = condition | Q(("tags__name", name));
+}
+let query = Article::objects().filter(condition);
+```
+
+All branches in one filter call share relationship joins, including `F()`
+references. AND conditions on a collection therefore apply to the same joined
+row; chained filter calls create separate join groups. OR branches retain LEFT
+JOINs so a local condition can match even when a related row is missing.
+Negation emits SQL `NOT` over the grouped condition. NULL comparisons follow
+PostgreSQL's three-valued logic, and collection negation applies to each joined
+row. Use `isnull` for explicit NULL tests and `distinct()` when collection joins
+produce duplicate root rows.
+
+Construction remains lazy: lookups are validated when the condition is passed
+to `filter(...)` or `try_filter(...)`, using that query's registry.
+`try_filter(...)` reports the failing lookup path even inside nested conditions.
 
 ## F() field expressions
 

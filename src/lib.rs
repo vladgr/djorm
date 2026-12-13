@@ -14,6 +14,7 @@
 
 extern crate self as djorm;
 
+mod condition;
 pub mod db;
 mod expression;
 mod lookup;
@@ -23,6 +24,7 @@ mod record;
 mod registry;
 mod relation;
 
+pub use condition::{QueryCondition, Q};
 pub use djorm_macros::model;
 pub use expression::{FieldExpression, F};
 pub use lookup::{lookup, Filter, FilterError, IntoFilter, Lookup, LookupValue};

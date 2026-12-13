@@ -96,7 +96,7 @@ impl<T: RegisteredModel> Manager<T> {
         query
     }
 
-    /// Add a native SeaQuery condition or dynamic (path, value) lookups.
+    /// Add a native condition, dynamic lookups, or a composed Q() expression.
     /// Invalid lookup paths and value shapes panic before database execution.
     #[track_caller]
     pub fn filter(self, filter: impl IntoFilter) -> Self {
@@ -265,7 +265,8 @@ impl<'registry> QuerySet<'registry> {
         }
     }
 
-    /// Add native conditions or dynamic lookups, sharing joins within a group.
+    /// Add native conditions, dynamic lookups, or Q() expressions, sharing joins
+    /// within this filter call.
     /// This validates the lookups immediately and does not execute SQL.
     #[track_caller]
     pub fn filter(self, filter: impl IntoFilter) -> Self {

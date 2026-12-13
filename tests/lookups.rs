@@ -6,7 +6,7 @@ use djorm::sea_orm::{
 };
 use djorm::{
     get_model, lookup, Date, DateTimeWithTimeZone, Lookup, LookupValue, Registry, RelationKind,
-    Time, F,
+    Time, F, Q,
 };
 
 mod models {
@@ -451,6 +451,291 @@ fn dynamic_filters_keep_typed_results_and_compose_with_native_conditions() {
         typed.clone().build(DbBackend::Postgres),
         typed.sea_orm().build(DbBackend::Postgres)
     );
+}
+
+#[test]
+fn q_operators_preserve_boolean_grouping_and_bound_parameter_order() {
+    let score = Q(("score__gte", 10));
+    let title = Q(("title", "Rust"));
+    let active = Q(("active", true));
+    for (condition, expected, bound) in [
+        (
+            &score & &title,
+            r#""entries"."score" >= $1 AND "entries"."headline" = $2"#,
+            vec![10.into(), "Rust".into()],
+        ),
+        (
+            &score | &title,
+            r#""entries"."score" >= $1 OR "entries"."headline" = $2"#,
+            vec![10.into(), "Rust".into()],
+        ),
+        (!&score, r#"NOT "entries"."score" >= $1"#, vec![10.into()]),
+        (
+            !(&score & &title),
+            r#"NOT ("entries"."score" >= $1 AND "entries"."headline" = $2)"#,
+            vec![10.into(), "Rust".into()],
+        ),
+        (
+            !(&score | &title),
+            r#"NOT ("entries"."score" >= $1 OR "entries"."headline" = $2)"#,
+            vec![10.into(), "Rust".into()],
+        ),
+        (
+            (&score | &title) & &active,
+            r#"("entries"."score" >= $1 OR "entries"."headline" = $2) AND "entries"."active" = $3"#,
+            vec![10.into(), "Rust".into(), true.into()],
+        ),
+        (
+            &score & (&title | &active),
+            r#""entries"."score" >= $1 AND ("entries"."headline" = $2 OR "entries"."active" = $3)"#,
+            vec![10.into(), "Rust".into(), true.into()],
+        ),
+        (
+            &score | &title & &active,
+            r#""entries"."score" >= $1 OR ("entries"."headline" = $2 AND "entries"."active" = $3)"#,
+            vec![10.into(), "Rust".into(), true.into()],
+        ),
+    ] {
+        for statement in [
+            Entry::objects()
+                .filter(&condition)
+                .build(DbBackend::Postgres),
+            Entry::metadata()
+                .objects()
+                .filter(condition)
+                .build(DbBackend::Postgres),
+        ] {
+            assert_eq!(statement.sql.split_once(" WHERE ").unwrap().1, expected);
+            assert_eq!(values(&statement), bound);
+        }
+    }
+}
+
+#[test]
+fn q_accepts_existing_filter_inputs_and_reuses_cloned_or_borrowed_conditions() {
+    let lookups = vec![lookup("score__gte", F("pk") + 1), lookup("title", "Rust")];
+    let grouped = Q(&lookups);
+    let native = Q(Condition::any().add(models::entry::Column::Score.lt(100)));
+    let active = Q(F("active"));
+    let statement = Entry::objects()
+        .filter((Q(&grouped) | native.clone()) & !active)
+        .build(DbBackend::Postgres);
+    assert_eq!(
+        statement.sql.split_once(" WHERE ").unwrap().1,
+        r#"(("entries"."score" >= "entries"."id" + $1 AND "entries"."headline" = $2) OR "entries"."score" < $3) AND (NOT "entries"."active")"#,
+    );
+    assert_eq!(values(&statement), &[1.into(), "Rust".into(), 100.into()]);
+
+    let simple = Q(models::entry::Column::Id.eq(7));
+    assert_eq!(
+        Entry::objects().filter(simple).build(DbBackend::Postgres),
+        Entry::objects()
+            .filter(models::entry::Column::Id.eq(7))
+            .build(DbBackend::Postgres),
+    );
+    assert_eq!(
+        Entry::objects().filter(&grouped).build(DbBackend::Postgres),
+        Entry::objects().filter(lookups).build(DbBackend::Postgres),
+    );
+    assert_eq!(
+        Entry::objects()
+            .filter(!!grouped.clone())
+            .build(DbBackend::Postgres),
+        Entry::objects().filter(grouped).build(DbBackend::Postgres),
+    );
+    assert_eq!(
+        Entry::objects().filter(native).build(DbBackend::Postgres),
+        Entry::objects()
+            .filter(("score__lt", 100))
+            .build(DbBackend::Postgres),
+    );
+    // Arrays remain AND groups, including heterogeneous Lookup values.
+    assert_eq!(
+        Entry::objects()
+            .filter(Q([lookup("score__gt", 1), lookup("active", true)]))
+            .build(DbBackend::Postgres),
+        Entry::objects()
+            .filter([lookup("score__gt", 1), lookup("active", true)])
+            .build(DbBackend::Postgres),
+    );
+}
+
+#[test]
+fn empty_q_is_neutral_for_both_connectors_and_negation() {
+    let base = Entry::objects().build(DbBackend::Postgres);
+    let score = Q(("score__gt", 10));
+    let filtered = Entry::objects().filter(&score).build(DbBackend::Postgres);
+    for empty in [
+        Q(()),
+        djorm::QueryCondition::default(),
+        Q(Vec::<Lookup>::new()),
+        Q([] as [Lookup; 0]),
+        !Q(()),
+        Q(()) & Q(()),
+        Q(()) | !Q(()),
+        !(Q(()) & !Q(())),
+    ] {
+        assert_eq!(
+            Entry::objects().filter(&empty).build(DbBackend::Postgres),
+            base,
+        );
+        for condition in [
+            &empty & &score,
+            &score & &empty,
+            &empty | &score,
+            &score | &empty,
+            (&empty | &score) & &empty,
+        ] {
+            assert_eq!(
+                Entry::objects()
+                    .filter(condition)
+                    .build(DbBackend::Postgres),
+                filtered,
+            );
+        }
+    }
+    let mut condition = Q(());
+    for value in [1, 2, 3] {
+        condition = condition | Q(("score", value));
+    }
+    let statement = Entry::objects()
+        .filter(condition)
+        .build(DbBackend::Postgres);
+    assert_eq!(statement.sql.matches(" OR ").count(), 2);
+    assert_eq!(values(&statement), &[1.into(), 2.into(), 3.into()]);
+}
+
+#[test]
+fn q_shares_relation_joins_across_branches_and_f_expressions() {
+    let grouped = Entry::objects()
+        .filter(
+            (Q(("tags__name", "Rust")) | Q(("author__name", "Ada")))
+                & !Q(("tags__age__lt", F("tags__owner__age"))),
+        )
+        .build(DbBackend::Postgres);
+    assert_eq!(grouped.sql.matches("LEFT JOIN").count(), 4);
+    assert!(grouped.sql.contains(r#""__djl1"."name" = $1"#));
+    assert!(grouped.sql.contains(r#""__djl2"."name" = $2"#));
+    assert!(grouped
+        .sql
+        .contains(r#"NOT "__djl1"."age" < "__djl3"."age""#));
+    assert_eq!(values(&grouped), &["Rust".into(), "Ada".into()]);
+
+    let chained = Entry::objects()
+        .filter(Q(("tags__name", "Rust")))
+        .dynamic()
+        .filter(Q(("tags__age__gt", 18)) | Q(("tags__age__lt", 3)))
+        .select_related("author")
+        .build(DbBackend::Postgres);
+    assert_eq!(chained.sql.matches("LEFT JOIN").count(), 5);
+    assert!(chained
+        .sql
+        .contains(r#""__djl3"."age" > $2 OR "__djl3"."age" < $3"#));
+    assert!(chained.sql.contains(r#"LEFT JOIN "authors" AS "__dj1""#));
+    assert_eq!(values(&chained), &["Rust".into(), 18.into(), 3.into()]);
+
+    let reverse = Author::objects()
+        .filter(Q(("entries__score__gt", 10)) & Q(("entries__active", true)))
+        .build(DbBackend::Postgres);
+    assert_eq!(reverse.sql.matches("LEFT JOIN").count(), 1);
+}
+
+#[test]
+fn q_negates_null_checks_and_keeps_empty_in_distinct_from_empty_q() {
+    let null = Entry::objects()
+        .filter(!Q(("author_id", None::<i64>)))
+        .build(DbBackend::Postgres);
+    assert!(null.sql.contains(r#"NOT "entries"."writer_id" IS NULL"#));
+    assert!(values(&null).is_empty());
+
+    let empty_in = Q(("score__in", Vec::<i32>::new()));
+    let statement = Entry::objects()
+        .filter(&empty_in | Q(("active", true)))
+        .build(DbBackend::Postgres);
+    assert!(statement.sql.contains(" OR "));
+    let negated = Entry::objects()
+        .filter(!empty_in)
+        .build(DbBackend::Postgres);
+    assert!(negated.sql.contains("NOT"));
+}
+
+#[test]
+fn invalid_nested_q_conditions_fail_during_filter_construction() {
+    for (invalid, path) in [
+        (Q(("missing", 1)), "missing"),
+        (Q(("tags__missing", 1)), "tags__missing"),
+        (Q(("score__range", [1])), "score__range"),
+        (Q(("score__gt", F("author__missing"))), "score__gt"),
+        (Q(F("score")), "F()"),
+    ] {
+        let nested = !(Q(("active", true)) | invalid);
+        let typed = Entry::objects().try_filter(&nested).unwrap_err();
+        let dynamic = Entry::metadata().objects().try_filter(nested).unwrap_err();
+        assert_eq!(typed, dynamic);
+        assert_eq!(typed.path, path);
+        assert_eq!(typed.model, "lookups.Entry");
+    }
+}
+
+#[test]
+#[should_panic(expected = "Invalid lookup 'author__nmae' on 'lookups.Entry'")]
+fn q_filter_panics_for_nested_lookup_typos() {
+    Entry::objects().filter(!Q(("author__nmae", "Ada")) | Q(("active", true)));
+}
+
+#[test]
+fn q_resolves_with_the_supplied_registry_and_leaves_clones_unchanged() {
+    let registry = Registry::from_models([
+        Entry::metadata(),
+        Author::metadata(),
+        EntryTag::metadata(),
+        Tag::metadata(),
+    ])
+    .unwrap();
+    let base = registry.objects(Entry::metadata());
+    let condition = Q(("tags__name", "Rust")) | !Q(("author__age__lt", 18));
+    let filtered = base.clone().filter(&condition).limit(3);
+    assert!(!base.build(DbBackend::Postgres).sql.contains("WHERE"));
+    assert!(!base.build(DbBackend::Postgres).sql.contains("JOIN"));
+    let statement = filtered.build(DbBackend::Postgres);
+    assert_eq!(statement.sql.matches("LEFT JOIN").count(), 3);
+    assert!(statement.sql.contains(" OR "));
+    assert_eq!(values(&statement), &["Rust".into(), 18.into(), 3u64.into()]);
+    assert!(djorm::db::get().is_err());
+}
+
+#[tokio::test]
+async fn q_filters_preserve_typed_rows_and_dynamic_record_loading() {
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_query_results([[Author {
+            id: 1,
+            name: "Ada".into(),
+            age: 30,
+            code: "ada".into(),
+        }]])
+        .append_query_results([vec![row(vec![
+            1i64.into(),
+            "Ada".into(),
+            30.into(),
+            "ada".into(),
+        ])]])
+        .into_connection();
+    let condition = Q(("age__gte", 18)) & !Q(("name", "Bob"));
+    let authors: Vec<Author> = Author::objects()
+        .filter(&condition)
+        .all_on(&db)
+        .await
+        .unwrap();
+    let records = Author::metadata()
+        .objects()
+        .filter(condition)
+        .all_on(&db)
+        .await
+        .unwrap();
+    assert_eq!(authors[0].name, "Ada");
+    assert_eq!(records[0].to_model::<Author>().unwrap().id, authors[0].id);
+    assert!(!records[0].is_loaded("entries"));
+    assert_eq!(db.into_transaction_log().len(), 2);
 }
 
 #[test]
