@@ -668,9 +668,18 @@ let query = Article::objects()
 ```
 
 A dynamic queryset also supports `filter(SeaQueryCondition)`, `order_by("field",
-Order::Asc)`, `limit(n)`, and `offset(n)`. `build(DbBackend::Postgres)` returns the
-primary statement for inspection. Prefetch statements depend on fetched keys
-and are constructed during execution. `all().await` uses the shared pool;
+Order::Asc)`, `limit(n)`, and `offset(n)`. `query()` returns the primary PostgreSQL
+SQL as a string with parameter values rendered as SQL literals, without executing
+it. `build(DbBackend::Postgres)` returns the statement with placeholders and bound
+values. For example:
+
+```rust
+let sql = Article::metadata().objects().filter(("score__gte", 10)).query();
+println!("{sql}");
+```
+
+Prefetch statements depend on fetched keys and are constructed during execution.
+`all().await` uses the shared pool;
 `all_on(&connection).await` uses an explicit connection or transaction. Database
 and decoding errors return `DbErr`.
 
@@ -708,8 +717,13 @@ Run these from this directory:
 
 ```sh
 cargo test --workspace
+cargo test --test test_sql
 cargo run -p djorm-two-apps
 ```
+
+The tests in `tests/test_sql/` assert complete SQL strings for field types and
+comparisons, foreign keys, many-to-many relations, and Q()/F() expressions.
+Run just these with `cargo test --test test_sql`.
 
 The tests and example require no PostgreSQL server. They cover discovery,
 metadata, every requested field lookup, lookup errors, duplicate names, generated entities, PostgreSQL SQL,

@@ -326,6 +326,13 @@ impl<'registry> QuerySet<'registry> {
         backend.build(&plan(self.model, self.base.clone(), &self.loads).statement)
     }
 
+    /// Return the primary PostgreSQL SQL with parameter values rendered as SQL
+    /// literals, without executing the query. Prefetch queries require fetched
+    /// keys and are generated only during evaluation.
+    pub fn query(&self) -> String {
+        self.build(DbBackend::Postgres).to_string()
+    }
+
     /// Evaluate the entire eager-loading plan on the shared PostgreSQL pool.
     pub async fn all(&self) -> Result<Vec<Record>, DbErr> {
         self.all_on(crate::db::get()?).await
