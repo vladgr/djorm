@@ -8,6 +8,24 @@ description = "Django-inspired application and model discovery on SeaORM"
 members = ["djorm-build", "djorm-macros", "examples/two-apps"]
 resolver = "2"
 
+# These fixtures need their own process: the default pool is global, and
+# deliberately invalid model declarations must not enter other registries.
+[[test]]
+name = "test_db_unconfigured"
+path = "tests/test_db/database_unconfigured.rs"
+
+[[test]]
+name = "test_app_duplicates"
+path = "tests/test_app/duplicates.rs"
+
+[[test]]
+name = "test_relation_invalid"
+path = "tests/test_relation/invalid_relations.rs"
+
+[[test]]
+name = "test_relation_m2m_validation"
+path = "tests/test_relation/many_to_many_validation.rs"
+
 [dependencies]
 djorm-macros = { version = "0.1.0", path = "djorm-macros" }
 inventory = "0.3"

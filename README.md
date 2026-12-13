@@ -717,13 +717,22 @@ Run these from this directory:
 
 ```sh
 cargo test --workspace
-cargo test --test test_sql
 cargo run -p djorm-two-apps
 ```
 
-The tests in `tests/test_sql/` assert complete SQL strings for field types and
-comparisons, foreign keys, many-to-many relations, and Q()/F() expressions.
-Run just these with `cargo test --test test_sql`.
+Integration tests are grouped by area:
+
+| Directory | Coverage | Run this group |
+| --- | --- | --- |
+| `tests/test_db/` | Shared database pool, explicit connections, and unconfigured execution. | `cargo test --test 'test_db*'` |
+| `tests/test_app/` | App discovery, model registration, metadata, and duplicate names. | `cargo test --test 'test_app*'` |
+| `tests/test_filter/` | Lookups, field types, and Q()/F() expressions. | `cargo test --test 'test_filter*'` |
+| `tests/test_relation/` | Foreign keys, many-to-many relations, validation, and eager loading. | `cargo test --test 'test_relation*'` |
+| `tests/test_sql/` | Complete SQL assertions for field comparisons, foreign keys, many-to-many relations, and Q()/F() expressions. | `cargo test --test test_sql` |
+
+Tests that change the global pool or declare invalid models have separate Cargo
+targets within their group, preserving process isolation. The quoted target
+patterns above include these targets.
 
 The tests and example require no PostgreSQL server. They cover discovery,
 metadata, every requested field lookup, lookup errors, duplicate names, generated entities, PostgreSQL SQL,
